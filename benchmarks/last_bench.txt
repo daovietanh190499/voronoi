@@ -1,0 +1,8 @@
+  0%|          | 0/37 [00:00<?, ?it/s] 95%|█████████▍| 35/37 [00:00<00:00, 343.99it/s]100%|██████████| 37/37 [00:00<00:00, 343.24it/s]
+[info] N=190951 frames=5 390x260 sh=3
+[voronoi_utils.cuda] FPS: 433.5081
+[radfoam]            FPS: 433.4328
+[compare] CUDA facade vs radfoam gap: 0.017%
+[psnr view 0] vu_vs_rf=inf  vu_vs_gt=17.544  rf_vs_gt=17.544
+[psnr view 1] vu_vs_rf=inf  vu_vs_gt=12.270  rf_vs_gt=12.270
+[python engines on 4096 rays] radfoam=872.65 iter/s  triton=0.91 iter/s  gap=99.9%

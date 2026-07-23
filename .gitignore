@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Native / CUDA build artifacts
+*.so
+*.o
+*.a
+*.dylib
+build/
+**/cuda/_ext/build/
+**/cuda/_ext/*.so
+**/gdel3d/build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Train / experiment outputs
+train/output/
+**/output/
+*.pt
+*.pth
+*.ply
+*.log
+runs/
+wandb/
+tb_logs/
+events.out.tfevents.*
+
+# Images / media generated at runtime
+*.png
+*.jpg
+*.jpeg
+!docs/**/*.png
+!docs/**/*.jpg
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Cursor
+.cursor/
+.claude/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+*.pem
+credentials.json
+
+# Misc
+*.tmp
+*.bak
+.cache/

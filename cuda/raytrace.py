@@ -1,0 +1,276 @@
+"""CUDA raytrace with autograd (native extension, no radfoam)."""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Union
+
+import torch
+
+from voronoi_utils.common.starts import starting_points_from_rays
+from voronoi_utils.common.types import AdjacencyCSR, RayBatch, TraceResult
+
+from .Voronoi import Voronoi
+from .build_adjacency import build_adjacency
+from ._ext import get_ext
+
+
+def build_adjacent_offsets(
+    points: torch.Tensor,
+    adjacency: AdjacencyCSR,
+    chunk: int = 1_000_000,
+) -> torch.Tensor:
+    """Packed half4 neighbor offsets (dx,dy,dz,0), same layout as radfoam."""
+    idx = adjacency.indices.long()
+    off = adjacency.offsets.long()
+    self_point_inds = torch.zeros_like(idx)
+    scatter_inds = off[1:-1]
+    self_point_inds.scatter_add_(
+        0, scatter_inds, torch.ones_like(scatter_inds)
+    )
+    self_point_inds = torch.cumsum(self_point_inds, dim=0)
+    pieces = []
+    pts = points.float()
+    for s in range(0, idx.shape[0], chunk):
+        e = min(s + chunk, idx.shape[0])
+        diff = pts[idx[s:e]] - pts[self_point_inds[s:e]]
+        diff = torch.cat(
+            [
+                diff,
+                torch.zeros(
+                    diff.shape[0], 1, device=diff.device, dtype=diff.dtype
+                ),
+            ],
+            dim=1,
+        ).to(torch.half)
+        pieces.append(diff)
+    return torch.cat(pieces, dim=0)
+
+
+def nearest_sites(points: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+    ext = get_ext()
+    return ext.nearest_sites(points, queries)
+
+
+class _TraceVoronoiFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        points,
+        attrs,
+        adj_idx,
+        adj_off,
+        rays,
+        start,
+        adj_diff,
+        sh_degree,
+        weight_threshold,
+        max_steps,
+        white_bg,
+    ):
+        ext = get_ext()
+        rgba, n_isect = ext.raytrace_forward(
+            points.contiguous(),
+            attrs.contiguous(),
+            adj_idx.contiguous(),
+            adj_off.contiguous(),
+            rays.contiguous(),
+            start.contiguous(),
+            adj_diff,
+            int(sh_degree),
+            float(weight_threshold),
+            int(max_steps),
+            bool(white_bg),
+        )
+        # Keep adj_diff for a matching face-walk in backward
+        if adj_diff is not None:
+            ctx.save_for_backward(
+                points, attrs, adj_idx, adj_off, rays, start, rgba, adj_diff
+            )
+            ctx.has_adj_diff = True
+        else:
+            ctx.save_for_backward(
+                points, attrs, adj_idx, adj_off, rays, start, rgba
+            )
+            ctx.has_adj_diff = False
+        ctx.sh_degree = int(sh_degree)
+        ctx.weight_threshold = float(weight_threshold)
+        ctx.max_steps = int(max_steps)
+        ctx.white_bg = bool(white_bg)
+        return rgba, n_isect
+
+    @staticmethod
+    def backward(ctx, grad_rgba, grad_n_isect):
+        del grad_n_isect
+        saved = ctx.saved_tensors
+        points, attrs, adj_idx, adj_off, rays, start, rgba = saved[:7]
+        adj_diff = saved[7] if ctx.has_adj_diff else None
+        if grad_rgba is None:
+            return (None,) * 11
+        ext = get_ext()
+        points_grad, attrs_grad = ext.raytrace_backward(
+            points,
+            attrs,
+            adj_idx,
+            adj_off,
+            rays,
+            start,
+            rgba,
+            grad_rgba.contiguous(),
+            adj_diff,
+            ctx.sh_degree,
+            ctx.weight_threshold,
+            ctx.max_steps,
+            ctx.white_bg,
+        )
+        return (
+            points_grad,
+            attrs_grad,
+            None,
+            None,
+            None,
+            None,
+            None,  # adj_diff
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def raytrace(
+    voronoi: Voronoi,
+    rays: Union[torch.Tensor, RayBatch],
+    adjacency: Optional[AdjacencyCSR] = None,
+    start_idx: Optional[torch.Tensor] = None,
+    adjacent_offsets: Optional[torch.Tensor] = None,
+    sh_degree: Optional[int] = None,
+    attr_dtype: torch.dtype = torch.float16,
+    return_contribution: bool = False,
+    depth_quantiles: Optional[torch.Tensor] = None,
+    compose: bool = True,
+    weight_threshold: float = 1e-3,
+    max_steps: int = 1024,
+    white_bg: bool = False,
+    chunk_rays: int = 16384,
+) -> TraceResult:
+    """Trace with native CUDA kernels (+ autograd on points/attrs).
+
+    Pass ``adjacent_offsets`` (half4 from ``build_adjacent_offsets``) to use the
+    packed-offset face walk (same idea as radfoam ``trace_benchmark``).
+    """
+    del return_contribution, depth_quantiles, compose, chunk_rays, attr_dtype
+    if isinstance(rays, RayBatch):
+        ray_t = rays.rays
+        if start_idx is None:
+            start_idx = rays.start_idx
+    else:
+        ray_t = rays
+
+    if adjacency is None:
+        adjacency = build_adjacency(voronoi, source="auto")
+
+    points = voronoi.xyz.float().contiguous()
+    attrs = voronoi.attributes(attr_dtype=torch.float32).contiguous()
+    sh_degree = int(sh_degree if sh_degree is not None else voronoi.sh_degree)
+
+    shape = ray_t.shape[:-1]
+    flat = ray_t.reshape(-1, 6).contiguous().float()
+    if start_idx is None:
+        with torch.no_grad():
+            start = starting_points_from_rays(
+                points.detach(),
+                None,
+                flat,
+                nn_fn=lambda pts, q: nearest_sites(pts, q).long(),
+            ).reshape(-1)
+    else:
+        start = start_idx.reshape(-1)
+
+    adj_diff = None
+    if adjacent_offsets is not None:
+        adj_diff = adjacent_offsets.contiguous().to(torch.half)
+
+    rgba, n_isect = _TraceVoronoiFn.apply(
+        points,
+        attrs,
+        adjacency.indices.to(torch.int32).contiguous(),
+        adjacency.offsets.to(torch.int32).contiguous(),
+        flat,
+        start.to(torch.int32).contiguous(),
+        adj_diff,
+        sh_degree,
+        float(weight_threshold),
+        int(max_steps),
+        bool(white_bg),
+    )
+    return TraceResult(
+        rgba=rgba.reshape(*shape, 4),
+        num_intersections=n_isect.reshape(*shape),
+    )
+
+
+def trace_benchmark(
+    voronoi: Voronoi,
+    cameras: List[Dict],
+    start_points: torch.Tensor,
+    adjacency: Optional[AdjacencyCSR] = None,
+    adjacent_offsets: Optional[torch.Tensor] = None,
+    attr_dtype: torch.dtype = torch.float16,
+    weight_threshold: float = 0.05,
+    max_steps: int = 1024,
+    n_reps: int = 5,
+    warmup: bool = True,
+) -> float:
+    """FPS via native camera kernel (half attrs + half4 adjacent offsets)."""
+    if adjacency is None:
+        adjacency = build_adjacency(voronoi, source="auto")
+    device = voronoi.xyz.device
+    points = voronoi.xyz.float().contiguous()
+    attrs = voronoi.attributes(attr_dtype=attr_dtype).contiguous()
+    if adjacent_offsets is None:
+        adjacent_offsets = build_adjacent_offsets(points, adjacency)
+    else:
+        adjacent_offsets = adjacent_offsets.contiguous().to(torch.half)
+
+    adj_idx = adjacency.indices.to(torch.int32).contiguous()
+    adj_off = adjacency.offsets.to(torch.int32).contiguous()
+    sh_degree = int(voronoi.sh_degree)
+    ext = get_ext()
+
+    def _run_once():
+        for i, cam in enumerate(cameras):
+            sp = start_points[i].to(device=device).reshape(-1)
+            if sp.numel() != 1:
+                sp = sp[:1]
+            ext.trace_benchmark(
+                points,
+                attrs,
+                adj_idx,
+                adj_off,
+                adjacent_offsets,
+                cam["position"].to(device="cpu", dtype=torch.float32).reshape(3),
+                cam["forward"].to(device="cpu", dtype=torch.float32).reshape(3),
+                cam["right"].to(device="cpu", dtype=torch.float32).reshape(3),
+                cam["up"].to(device="cpu", dtype=torch.float32).reshape(3),
+                float(cam["fov"]),
+                int(cam["width"]),
+                int(cam["height"]),
+                sp.to(torch.int32),
+                sh_degree,
+                float(weight_threshold),
+                int(max_steps),
+            )
+
+    torch.cuda.synchronize()
+    if warmup:
+        _run_once()
+        torch.cuda.synchronize()
+    start_event = torch.cuda.Event(enable_timing=True)
+    end_event = torch.cuda.Event(enable_timing=True)
+    start_event.record()
+    for _ in range(n_reps):
+        _run_once()
+    end_event.record()
+    torch.cuda.synchronize()
+    total_ms = start_event.elapsed_time(end_event)
+    return n_reps * len(cameras) / (total_ms / 1000.0)
