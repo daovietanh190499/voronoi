@@ -1,4 +1,4 @@
-"""Modular Voronoi utilities — independent package (PyTorch + SciPy)."""
+"""Modular Voronoi utilities — CUDA package (independent of radfoam)."""
 
 from voronoi_utils.common.types import AdjacencyCSR, RayBatch, TraceResult
 from voronoi_utils.common.attrs import ParamLayout, pack_radfoam_attrs

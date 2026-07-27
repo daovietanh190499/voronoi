@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 
 #include "kernels.h"
+#include "gcvt.h"
 
 namespace {
 
@@ -197,6 +198,20 @@ torch::Tensor trace_benchmark(
 
 }  // namespace
 
+torch::Tensor gcvt_run_labels(torch::Tensor density, int n_points,
+                               int depth, int max_iter) {
+  auto [labels, sites, energy, n_iter] =
+      vu_cuda::launch_gcvt_run(density, n_points, depth, max_iter,
+                               torch::Tensor{});
+  return labels;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, float, int>
+gcvt_run_full(torch::Tensor density, int n_points, int depth, int max_iter) {
+  return vu_cuda::launch_gcvt_run(density, n_points, depth, max_iter,
+                                  torch::Tensor{});
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "voronoi_utils native CUDA kernels (independent of radfoam)";
   m.def("nearest_sites", &nearest_sites, "Brute-force nearest site indices");
@@ -206,4 +221,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Voronoi face-walk backward (points + attr grads)");
   m.def("trace_benchmark", &trace_benchmark,
         "Camera-path FPS kernel (half attrs + half4 offsets)");
+  m.def("gcvt_run_labels", &gcvt_run_labels,
+        "gCVT-3D: returns label volume [S,S,S] int32");
+  m.def("gcvt_run_full", &gcvt_run_full,
+        "gCVT-3D: returns (labels, sites_xyz_int, energy, n_iter)");
 }

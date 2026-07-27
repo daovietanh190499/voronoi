@@ -4,9 +4,9 @@
 Example
 -------
   cd /mnt/data/research
-  PYTHONPATH=/mnt/data/research \\
-    python voronoi_utils/train/train.py \\
-      --config voronoi_utils/train/config_bonsai_1k.yaml
+  PYTHONPATH=/mnt/data/research:./voronoi_utils/cuda/_ext \\
+    python voronoi_utils/example/radfoam/train.py \\
+      --config voronoi_utils/example/radfoam/config_bonsai_1k.yaml
 """
 
 from __future__ import annotations
@@ -26,12 +26,12 @@ import yaml
 from PIL import Image
 from torch import nn
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from voronoi_utils.common.colmap_data import DataHandler
-from voronoi_utils.train.scene import VoronoiTrainScene
-from voronoi_utils.train.utils import psnr
+from voronoi_utils.example.radfoam.scene import VoronoiTrainScene
+from voronoi_utils.example.radfoam.utils import psnr
 
 seed = 42
 torch.manual_seed(seed)
@@ -55,7 +55,9 @@ def train(cfg: Namespace) -> None:
     )
     out_dir = Path(getattr(cfg, "out_dir", ""))
     if not out_dir.parts:
-        out_dir = REPO / "voronoi_utils" / "train" / "output" / experiment_name
+        out_dir = (
+            REPO / "voronoi_utils" / "example" / "radfoam" / "output" / experiment_name
+        )
     else:
         out_dir = out_dir if out_dir.is_absolute() else (REPO / out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

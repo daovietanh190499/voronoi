@@ -2,31 +2,37 @@
 
 Thư viện **Voronoi / Radiant Foam–style** độc lập: ray tracing khả vi phân trên GPU, **không** `import radfoam`.
 
-Kernel CUDA viết mới (face-walk forward/backward, half4 adjacent offsets, nearest sites). Topology Delaunay theo API **gDel3D**. Pipeline train/eval dùng chung autograd CUDA (points, density, SH).
+Kernel CUDA (face-walk forward/backward, half4 adjacent offsets, nearest sites). Topology Delaunay theo API **gDel3D**. Pipeline train/eval dùng autograd CUDA (points, density, SH).
 
 ## Cấu trúc
 
 | Module | Vai trò |
 |--------|---------|
-| `voronoi_utils.cuda` | Native CUDA: `raytrace` fwd+bwd, adjacency, Delaunay API |
-| `voronoi_utils.python` | Pure PyTorch face-walk (prototype / so sánh) |
-| `voronoi_utils.train` | Train & eval qua CUDA autograd |
+| `voronoi_utils.cuda` | Native CUDA: `raytrace` fwd+bwd, **gCVT-3D**, adjacency, Delaunay |
 | `voronoi_utils.common` | Types, COLMAP I/O, SH layout, starts |
-| `voronoi_utils.benchmarks` | Smoke / so sánh (tùy chọn) |
+| `voronoi_utils.example` | Ví dụ runnable (CSR, CVT, Delaunay, custom params, RadFoam train) |
+| `voronoi_utils.benchmarks` | Smoke / so sánh / **gCVT parity** |
 
 ```
 voronoi_utils/
 ├── cuda/
 │   ├── raytrace.py          # Python API + autograd
+│   ├── gcvt.py              # 3D CVT (PBA + Lloyd) trên density grid
 │   ├── Voronoi.py
 │   ├── build_adjacency.py
 │   ├── delaunay_triangulation.py
 │   └── _ext/                # Extension native
-│       ├── csrc/kernels.cu  # face-walk fwd/bwd + NN
+│       ├── csrc/kernels.cu
+│       ├── csrc/gcvt_kernels.cu
 │       ├── csrc/bindings.cpp
 │       └── setup.py
-├── python/                  # Pure PyTorch
-├── train/                   # train.py + config
+├── example/
+│   ├── voronoi_csr/         # Voronoi + CSR adjacency
+│   ├── cvt/                 # density grid → gCVT
+│   ├── delaunay/            # Delaunay dual
+│   ├── custom_parameter/    # ParamLayout tùy chỉnh
+│   └── radfoam/             # train scene kiểu Radiant Foam
+├── benchmarks/
 └── common/
 ```
 
@@ -71,20 +77,64 @@ loss = out.rgba[..., :3].mean()
 loss.backward()  # grads: points, density, SH
 ```
 
-Pure PyTorch (chậm hơn, không cần extension):
+## Examples
 
-```python
-from voronoi_utils.python.raytrace import raytrace
-raytrace(..., engine="pytorch")
+```bash
+cd /path/to/research
+export PYTHONPATH=.:./voronoi_utils/cuda/_ext
+
+python voronoi_utils/example/voronoi_csr/main.py
+python voronoi_utils/example/cvt/main.py
+python voronoi_utils/example/delaunay/main.py
+python voronoi_utils/example/custom_parameter/main.py
 ```
 
-## Train
+| Example | Nội dung |
+|---------|----------|
+| `voronoi_csr` | Sites ngẫu nhiên → Delaunay dual / kNN → CSR adjacency |
+| `cvt` | Density grid blob → `optimize_gcvt3d` → rebuild adjacency |
+| `delaunay` | gDel3D tetrahedra + dual CSR |
+| `custom_parameter` | `ParamLayout` tùy chỉnh (albedo/roughness/…) thay SH+density |
+| `radfoam` | Train NeRF-style trên COLMAP (SH + density) |
+
+## gCVT-3D (Centroidal Voronoi trên density grid)
+
+Tối ưu vị trí sites theo mật độ voxel 3D (PBA + Lloyd), port từ [gCentroidal-Voronoi-Tessellation](https://github.com/orzzzjq/gCentroidal-Voronoi-Tessellation). Kết quả label volume khớp bit-exact với binary `gcvt3d` trên các case parity đã kiểm tra.
+
+Chi tiết: [`../documents/gCVT3D_integration.md`](../documents/gCVT3D_integration.md).
+
+```python
+import torch
+from voronoi_utils.cuda import Voronoi, optimize_gcvt3d
+
+density = torch.ones(128, 128, 128, device="cuda")
+voronoi = Voronoi(xyz=torch.zeros(1000, 3))
+
+result = optimize_gcvt3d(
+    density, voronoi,
+    depth=1, max_iter=200,
+    return_labels=True, inplace=True,
+)
+# result.sites / result.labels / result.energy / result.elapsed_ms
+# Sau inplace: voronoi.adjacency = None → cần rebuild Delaunay trước khi raytrace
+```
+
+Parity benchmark:
+
+```bash
+PYTHONPATH=.:./voronoi_utils/cuda/_ext \
+  python voronoi_utils/benchmarks/bench_gcvt_parity.py \
+    --size 128 --points 1000 --depth 1 --max-iter 200 \
+    --gcvt3d-bin ../gCentroidal-Voronoi-Tessellation/gCVT-3D/gcvt3d
+```
+
+## Train (Radiant Foam–style)
 
 ```bash
 cd /path/to/research
 PYTHONPATH=.:./voronoi_utils/cuda/_ext \
-  python voronoi_utils/train/train.py \
-    --config voronoi_utils/train/config_bonsai_1k.yaml
+  python voronoi_utils/example/radfoam/train.py \
+    --config voronoi_utils/example/radfoam/config_bonsai_1k.yaml
 ```
 
 Config mặc định (`config_bonsai_1k.yaml`): 1000 iter, `rays_per_batch=1e6`, `trace_max_steps=1024`, topology `gdel3d`, eval đủ test views. Data COLMAP thường nằm dưới `radfoam/data/mipnerf360/`.
@@ -94,10 +144,11 @@ Config mặc định (`config_bonsai_1k.yaml`): 1000 iter, `rays_per_batch=1e6`,
 - **Delaunay**: public API chỉ `backend="gdel3d"`. Bản native gDel3D CUDA trong tree có thể chưa build trên CUDA 12; `_gdel3d_ext` fallback Qhull với cùng API.
 - **AABB tree** chưa port — nearest sites dùng brute-force CUDA (ổn cho start theo camera).
 - Backward hỗ trợ **points + attributes** (cùng ý tưởng `cell_intersection_grad` như Radiant Foam).
+- Raytrace CUDA kỳ vọng layout radfoam (SH + density). Attribute tùy chỉnh dùng `ParamLayout` như example `custom_parameter` (topology/adjacency vẫn dùng được).
 
 ## Acknowledgments
 
-Phần lớn mã nguồn trong package này được phát triển và chỉnh sửa với sự hỗ trợ của **[Cursor](https://cursor.com)** (AI coding agent): thiết kế API độc lập khỏi radfoam, viết kernel CUDA face-walk / autograd, wiring train loop, và tích hợp Delaunay qua API gDel3D.
+Phần lớn mã nguồn trong package này được phát triển và chỉnh sửa với sự hỗ trợ của **[Cursor](https://cursor.com)** (AI coding agent): thiết kế API độc lập khỏi radfoam, viết kernel CUDA face-walk / autograd, wiring train loop, tích hợp Delaunay qua API gDel3D, và port module **gCVT-3D**.
 
 ## References
 
@@ -138,5 +189,38 @@ GPU 3D Delaunay triangulation (API / upstream sources bundled under `cuda/_ext/g
   year      = {2014},
   publisher = {ACM},
   doi       = {10.1145/2556700.2556710}
+}
+```
+
+### gCVT / gPBA (Centroidal Voronoi Tessellation)
+
+GPU CVT trên lưới voxel (PBA + Lloyd multiscale), port trong `cuda/gcvt.py` / `cuda/_ext/csrc/gcvt_kernels.cu`:
+
+- Code: [https://github.com/orzzzjq/gCentroidal-Voronoi-Tessellation](https://github.com/orzzzjq/gCentroidal-Voronoi-Tessellation)
+- Paper (gCVT): Zheng et al., *IEEE TVCG* 2024 — [DOI 10.1109/TVCG.2022.3214821](https://doi.org/10.1109/TVCG.2022.3214821)
+- Paper (gPBA): Cao et al., *I3D* 2010 — [DOI 10.1145/1836845.1836858](https://doi.org/10.1145/1836845.1836858)
+- Tài liệu tích hợp: [`../documents/gCVT3D_integration.md`](../documents/gCVT3D_integration.md)
+
+```bibtex
+@article{zheng2024gcvt,
+  author  = {Zheng, Jiaqi and Tan, Tiow-Seng},
+  title   = {{gCVT}: {A} {GPU} Accelerated Algorithm for Centroidal Voronoi Tessellation},
+  journal = {IEEE Transactions on Visualization and Computer Graphics},
+  year    = {2024},
+  volume  = {30},
+  number  = {9},
+  pages   = {6221--6233},
+  doi     = {10.1109/TVCG.2022.3214821}
+}
+
+@inproceedings{cao2010gpba,
+  author    = {Cao, Thanh-Tung and Tang, Ke and Mohamed, Anis and Tan, Tiow-Seng},
+  title     = {Parallel Banding Algorithm to Compute Exact Distance Transform with the {GPU}},
+  booktitle = {Proceedings of the 2010 ACM Symposium on Interactive 3D Graphics and Games},
+  series    = {I3D '10},
+  pages     = {83--90},
+  year      = {2010},
+  publisher = {ACM},
+  doi       = {10.1145/1836845.1836858}
 }
 ```

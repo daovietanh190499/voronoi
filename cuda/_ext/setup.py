@@ -13,11 +13,16 @@ setup(
             sources=[
                 str(csrc / "bindings.cpp"),
                 str(csrc / "kernels.cu"),
+                str(csrc / "gcvt_kernels.cu"),
             ],
             include_dirs=[str(csrc)],
             extra_compile_args={
                 "cxx": ["-O3"],
-                "nvcc": ["-O3", "--use_fast_math"],
+                # gcvt_kernels.cu uses conservative -O2 (no fast_math) to
+                # preserve parity with the upstream standalone binary.
+                # Both files share the same nvcc flags; fast_math is safe for
+                # raytrace kernels but kept off here for numerical parity.
+                "nvcc": ["-O2"],
             },
         )
     ],

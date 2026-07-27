@@ -1,4 +1,4 @@
-"""Trainable Voronoi scene — independent of radfoam (PyTorch + SciPy)."""
+"""Trainable Voronoi scene — Radiant Foam–style (CUDA path, no radfoam imports)."""
 
 from __future__ import annotations
 

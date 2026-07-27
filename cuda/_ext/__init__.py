@@ -34,9 +34,13 @@ def get_ext():
     build_dir.mkdir(parents=True, exist_ok=True)
     _EXT = load(
         name="voronoi_utils_cuda_ext",
-        sources=[str(csrc / "bindings.cpp"), str(csrc / "kernels.cu")],
+        sources=[
+            str(csrc / "bindings.cpp"),
+            str(csrc / "kernels.cu"),
+            str(csrc / "gcvt_kernels.cu"),
+        ],
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["-O2"],
         build_directory=str(build_dir),
         verbose=False,
     )

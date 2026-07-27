@@ -61,9 +61,6 @@ def main():
         "--out",
         default=str(REPO / "documents/radfoam_main_output/render_voronoi_utils_demo"),
     )
-    ap.add_argument(
-        "--engine", choices=["pytorch", "cuda", "both"], default="pytorch"
-    )
     ap.add_argument("--views", default="0,8,16")
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--max_steps", type=int, default=512)
@@ -87,8 +84,8 @@ def main():
     from voronoi_utils.common.colmap_data import DataHandler
     from voronoi_utils.common.starts import starting_points_from_rays
     from voronoi_utils.common.io_model_pt import load_radfoam_model_pt
-    from voronoi_utils.python.Voronoi import Voronoi
-    from voronoi_utils.python.raytrace import raytrace
+    from voronoi_utils.cuda.Voronoi import Voronoi
+    from voronoi_utils.cuda.raytrace import raytrace
 
     with open(config_path) as f:
         cfg = yaml.safe_load(f)
@@ -116,66 +113,62 @@ def main():
     voronoi = Voronoi.from_radfoam_checkpoint(ckpt)
     print(
         f"[demo] N={voronoi.num_sites} sh={voronoi.sh_degree} "
-        f"res={W}x{H} engines={args.engine} stride={args.stride}"
+        f"res={W}x{H} stride={args.stride}"
     )
 
-    engines = ["pytorch", "cuda"] if args.engine == "both" else [args.engine]
+    eng_dir = out_dir / "renders" / "cuda"
+    eng_dir.mkdir(parents=True, exist_ok=True)
     meta = {"ckpt": str(ckpt_path), "config": str(config_path), "engines": {}}
+    view_stats = []
+    for vi in views:
+        if vi < 0 or vi >= rays.shape[0]:
+            continue
+        r = rays[vi].reshape(-1, 6).contiguous()
+        gt = rgbs[vi].reshape(-1, 3).contiguous()
+        if args.stride > 1:
+            r = r[:: args.stride].contiguous()
+            gt = gt[:: args.stride].contiguous()
+        start = starting_points_from_rays(voronoi.xyz, None, r).reshape(-1)
 
-    for engine in engines:
-        eng_dir = out_dir / "renders" / engine
-        eng_dir.mkdir(parents=True, exist_ok=True)
-        view_stats = []
-        for vi in views:
-            if vi < 0 or vi >= rays.shape[0]:
-                continue
-            r = rays[vi].reshape(-1, 6).contiguous()
-            gt = rgbs[vi].reshape(-1, 3).contiguous()
-            if args.stride > 1:
-                r = r[:: args.stride].contiguous()
-                gt = gt[:: args.stride].contiguous()
-            start = starting_points_from_rays(voronoi.xyz, None, r).reshape(-1)
+        t0 = time.time()
+        out = raytrace(
+            voronoi,
+            r,
+            adjacency=voronoi.adjacency,
+            start_idx=start,
+            max_steps=args.max_steps,
+            white_bg=True,
+            chunk_rays=args.chunk,
+        )
+        pred = out.rgba[..., :3]
+        torch.cuda.synchronize()
+        dt = time.time() - t0
+        score = psnr(pred, gt)
 
-            t0 = time.time()
-            out = raytrace(
-                voronoi,
-                r,
-                adjacency=voronoi.adjacency,
-                start_idx=start,
-                engine=engine,
-                max_steps=args.max_steps,
-                white_bg=True,
-                chunk_rays=args.chunk,
-            )
-            pred = out.rgba[..., :3]
-            torch.cuda.synchronize()
-            dt = time.time() - t0
-            score = psnr(pred, gt)
+        n = pred.shape[0]
+        if args.stride == 1:
+            pred_img = to_u8(pred.reshape(H, W, 3))
+            gt_img = to_u8(gt.reshape(H, W, 3))
+        else:
+            side = int(np.ceil(np.sqrt(n)))
+            pad = side * side - n
+            if pad > 0:
+                pred = torch.cat([pred, pred.new_zeros(pad, 3)], dim=0)
+                gt = torch.cat([gt, gt.new_zeros(pad, 3)], dim=0)
+            pred_img = to_u8(pred.reshape(side, side, 3))
+            gt_img = to_u8(gt.reshape(side, side, 3))
 
-            n = pred.shape[0]
-            if args.stride == 1:
-                pred_img = to_u8(pred.reshape(H, W, 3))
-                gt_img = to_u8(gt.reshape(H, W, 3))
-            else:
-                side = int(np.ceil(np.sqrt(n)))
-                pad = side * side - n
-                if pad > 0:
-                    pred = torch.cat([pred, pred.new_zeros(pad, 3)], dim=0)
-                    gt = torch.cat([gt, gt.new_zeros(pad, 3)], dim=0)
-                pred_img = to_u8(pred.reshape(side, side, 3))
-                gt_img = to_u8(gt.reshape(side, side, 3))
+        name = f"view_{vi:03d}_psnr_{score:.2f}"
+        make_strip(pred_img, gt_img).save(eng_dir / f"{name}.png")
+        print(f"[cuda] view {vi}: PSNR={score:.2f}  time={dt:.2f}s")
+        view_stats.append({"view": vi, "psnr": score, "seconds": dt})
 
-            name = f"view_{vi:03d}_psnr_{score:.2f}"
-            make_strip(pred_img, gt_img).save(eng_dir / f"{name}.png")
-            print(f"[{engine}] view {vi}: PSNR={score:.2f}  time={dt:.2f}s")
-            view_stats.append({"view": vi, "psnr": score, "seconds": dt})
-
-        meta["engines"][engine] = {
-            "mean_psnr": float(np.mean([v["psnr"] for v in view_stats]))
-            if view_stats
-            else None,
-            "views": view_stats,
-        }
+    meta["engines"]["cuda"] = {
+        "mean_psnr": float(np.mean([v["psnr"] for v in view_stats]))
+        if view_stats
+        else None,
+        "views": view_stats,
+    }
 
     (out_dir / "export_meta.json").write_text(json.dumps(meta, indent=2))
     print(f"[done] wrote {out_dir}")

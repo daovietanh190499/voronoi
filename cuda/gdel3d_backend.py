@@ -31,7 +31,7 @@ def gdel3d_triangulate(voronoi: "Voronoi"):
 
 class _TetAdjacencyHandle:
     def __init__(self, tets: torch.Tensor, n_sites: int, device: torch.device):
-        from voronoi_utils.python.build_adjacency import adjacency_from_tets
+        from .build_adjacency import adjacency_from_tets
 
         self._adj = adjacency_from_tets(tets, n_sites, device)
 

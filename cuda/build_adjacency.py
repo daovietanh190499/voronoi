@@ -1,4 +1,4 @@
-"""Build CSR adjacency — pure PyTorch / SciPy dual, no radfoam."""
+"""Build CSR adjacency from Delaunay dual or kNN fallback."""
 
 from __future__ import annotations
 
@@ -10,6 +10,34 @@ from voronoi_utils.common.types import AdjacencyCSR
 
 from .Voronoi import Voronoi
 from .delaunay_triangulation import DelaunayResult, delaunay_triangulation
+
+
+def adjacency_from_tets(
+    tets: torch.Tensor, n_sites: int, device: torch.device
+) -> AdjacencyCSR:
+    """Undirected edges from tetrahedra → CSR (sorted unique neighbors)."""
+    t = tets.to(device=device, dtype=torch.long)
+    edges = torch.cat(
+        [
+            t[:, [0, 1]],
+            t[:, [0, 2]],
+            t[:, [0, 3]],
+            t[:, [1, 2]],
+            t[:, [1, 3]],
+            t[:, [2, 3]],
+        ],
+        dim=0,
+    )
+    a = torch.minimum(edges[:, 0], edges[:, 1])
+    b = torch.maximum(edges[:, 0], edges[:, 1])
+    undirected = torch.unique(torch.stack([a, b], dim=1), dim=0)
+    both = torch.cat([undirected, undirected.flip(1)], dim=0)
+    both = both[both[:, 0].argsort()]
+    counts = torch.bincount(both[:, 0], minlength=n_sites)
+    offsets = torch.zeros(n_sites + 1, device=device, dtype=torch.uint32)
+    offsets[1:] = torch.cumsum(counts, dim=0).to(torch.uint32)
+    indices = both[:, 1].to(torch.uint32)
+    return AdjacencyCSR(indices=indices, offsets=offsets)
 
 
 def build_adjacency(
@@ -56,8 +84,6 @@ def build_adjacency(
                 offsets=tri.point_adjacency_offsets().to(torch.uint32),
             )
         else:
-            from voronoi_utils.python.build_adjacency import adjacency_from_tets
-
             if delaunay.tets is None:
                 raise ValueError("DelaunayResult has no tets")
             adj = adjacency_from_tets(

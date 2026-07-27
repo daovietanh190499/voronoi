@@ -117,7 +117,7 @@ class COLMAPScene:
 
 
 class DataHandler:
-    """Train/test ray provider compatible with voronoi_utils.train."""
+    """Train/test ray provider compatible with example/radfoam."""
 
     def __init__(
         self,
