@@ -65,7 +65,8 @@ def optimize_gcvt3d(
         voronoi.xyz (world-space) is ignored for seeding; the upstream CPU PRNG
         is always used to seed sites uniformly, matching the reference binary.
         After optimization, voronoi.xyz is updated if inplace=True.
-    depth : int — multiscale depth (0 = single scale, 1 = one coarse level).
+    depth : int — multiscale depth. Must be >= 1 (upstream default is 1).
+        depth=0 overflows the seed buffer (same quirk as the upstream binary).
         With 1M sites / 256³, depth=1 is the recommended setting.
     max_iter : int — max Lloyd iterations (convergence may stop earlier).
     grid_origin : (3,) float32 tensor — world-space min-corner of the grid.
@@ -102,6 +103,11 @@ def optimize_gcvt3d(
     if n_points <= 0 or n_points >= S * S * S:
         raise ValueError(
             f"voronoi.num_sites={n_points} is invalid for grid_size={S}"
+        )
+    if depth < 1:
+        raise ValueError(
+            f"depth={depth} is invalid; use depth>=1 "
+            "(depth=0 overflows the seed buffer, same as upstream gcvt3d)"
         )
 
     # ---- World-space mapping ----

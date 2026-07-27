@@ -112,10 +112,12 @@ def run_reference(gcvt3d_bin: str, S: int, N: int, depth: int, max_iter: int,
 
     # Parse gcvt_finished line
     elapsed_ms = None
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.splitlines() + proc.stderr.splitlines():
         if "gCVT finished in" in line:
             try:
-                elapsed_ms = float(line.split("in")[1].split("ms")[0].strip())
+                # e.g. "gCVT finished in 90.5 ms"
+                after = line.split("gCVT finished in", 1)[1]
+                elapsed_ms = float(after.split("ms")[0].strip())
             except Exception:
                 pass
 

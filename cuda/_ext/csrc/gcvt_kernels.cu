@@ -735,6 +735,9 @@ launch_gcvt_run(at::Tensor density, int n_points,
     TORCH_CHECK(S >= 64 && S % 32 == 0 && S < 1024,
                 "grid_size must be >= 64, < 1024, and multiple of 32");
     TORCH_CHECK(n_points > 0 && n_points < S * S * S, "invalid n_points");
+    TORCH_CHECK(depth >= 1,
+                "depth must be >= 1 (depth=0 overflows seed buffer; "
+                "matches upstream gcvt3d default of depth=1)");
 
     density = density.contiguous().to(torch::kFloat32);
 
