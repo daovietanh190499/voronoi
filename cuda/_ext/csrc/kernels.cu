@@ -8,6 +8,17 @@ namespace vu_cuda {
 namespace {
 
 constexpr int kFaceChunk = 4;
+constexpr int kAdjPad = 32;
+
+__constant__ float kC0 = 0.28209479177387814f;
+__constant__ float kC1 = 0.4886025119029199f;
+__constant__ float kC2[5] = {1.0925484305920792f, -1.0925484305920792f,
+                             0.31539156525252005f, -1.0925484305920792f,
+                             0.5462742152960396f};
+__constant__ float kC3[7] = {
+    -0.5900435899266435f, 2.890611442640554f,  -0.4570457994644658f,
+    0.3731763325901154f,  -0.4570457994644658f, 1.445305721320277f,
+    -0.5900435899266435f};
 
 __device__ __forceinline__ float3 make_f3(float x, float y, float z) {
   return make_float3(x, y, z);
@@ -29,42 +40,46 @@ __device__ __forceinline__ float3 normalize(float3 v) {
   return v * (1.f / n);
 }
 
-__device__ void eval_sh_basis(float3 d, int degree, float *basis) {
-  const float C0 = 0.28209479177387814f;
-  const float C1 = 0.4886025119029199f;
-  const float C2[5] = {1.0925484305920792f, -1.0925484305920792f,
-                       0.31539156525252005f, -1.0925484305920792f,
-                       0.5462742152960396f};
-  const float C3[7] = {
-      -0.5900435899266435f, 2.890611442640554f,  -0.4570457994644658f,
-      0.3731763325901154f,  -0.4570457994644658f, 1.445305721320277f,
-      -0.5900435899266435f};
+template <int Degree>
+__device__ __forceinline__ void eval_sh_basis_t(float3 d, float *basis) {
   float x = d.x, y = d.y, z = d.z;
+  basis[0] = kC0;
+  if constexpr (Degree > 0) {
+    basis[1] = -kC1 * y;
+    basis[2] = kC1 * z;
+    basis[3] = -kC1 * x;
+  }
+  if constexpr (Degree > 1) {
+    float xx = x * x, yy = y * y, zz = z * z;
+    basis[4] = kC2[0] * x * y;
+    basis[5] = kC2[1] * y * z;
+    basis[6] = kC2[2] * (2.f * zz - xx - yy);
+    basis[7] = kC2[3] * x * z;
+    basis[8] = kC2[4] * (xx - yy);
+  }
+  if constexpr (Degree > 2) {
+    float xx = x * x, yy = y * y, zz = z * z;
+    basis[9] = kC3[0] * y * (3.f * xx - yy);
+    basis[10] = kC3[1] * x * y * z;
+    basis[11] = kC3[2] * y * (4.f * zz - xx - yy);
+    basis[12] = kC3[3] * z * (2.f * zz - 3.f * xx - 3.f * yy);
+    basis[13] = kC3[4] * x * (4.f * zz - xx - yy);
+    basis[14] = kC3[5] * z * (xx - yy);
+    basis[15] = kC3[6] * x * (xx - 3.f * yy);
+  }
+}
+
+__device__ void eval_sh_basis(float3 d, int degree, float *basis) {
   for (int i = 0; i < 16; ++i)
     basis[i] = 0.f;
-  basis[0] = C0;
-  if (degree > 0) {
-    basis[1] = -C1 * y;
-    basis[2] = C1 * z;
-    basis[3] = -C1 * x;
-  }
-  if (degree > 1) {
-    float xx = x * x, yy = y * y, zz = z * z;
-    basis[4] = C2[0] * x * y;
-    basis[5] = C2[1] * y * z;
-    basis[6] = C2[2] * (2.f * zz - xx - yy);
-    basis[7] = C2[3] * x * z;
-    basis[8] = C2[4] * (xx - yy);
-  }
-  if (degree > 2) {
-    float xx = x * x, yy = y * y, zz = z * z;
-    basis[9] = C3[0] * y * (3.f * xx - yy);
-    basis[10] = C3[1] * x * y * z;
-    basis[11] = C3[2] * y * (4.f * zz - xx - yy);
-    basis[12] = C3[3] * z * (2.f * zz - 3.f * xx - 3.f * yy);
-    basis[13] = C3[4] * x * (4.f * zz - xx - yy);
-    basis[14] = C3[5] * z * (xx - yy);
-    basis[15] = C3[6] * x * (xx - 3.f * yy);
+  if (degree <= 0) {
+    eval_sh_basis_t<0>(d, basis);
+  } else if (degree == 1) {
+    eval_sh_basis_t<1>(d, basis);
+  } else if (degree == 2) {
+    eval_sh_basis_t<2>(d, basis);
+  } else {
+    eval_sh_basis_t<3>(d, basis);
   }
 }
 
@@ -85,16 +100,19 @@ __device__ float3 eval_rgb_sh_f(const float *attr, const float *basis, int bands
   return rgb;
 }
 
-__device__ float3 eval_rgb_sh_h(const __half *attr, const float *basis,
-                                int bands, float dens) {
+template <int Degree>
+__device__ __forceinline__ float3 eval_rgb_sh_h_t(const __half *attr,
+                                                  const float *basis,
+                                                  float dens) {
+  constexpr int bands = (Degree + 1) * (Degree + 1);
+  constexpr int sh_dim = 3 * bands;
+  if (dens <= 1e-6f)
+    return make_f3(0.f, 0.f, 0.f);
   float3 rgb = make_f3(0.5f, 0.5f, 0.5f);
-  if (dens > 1e-6f) {
-    for (int b = 0; b < bands; ++b) {
-      float w = basis[b];
-      rgb.x += w * __half2float(attr[b * 3 + 0]);
-      rgb.y += w * __half2float(attr[b * 3 + 1]);
-      rgb.z += w * __half2float(attr[b * 3 + 2]);
-    }
+  float *rgb_ch = &rgb.x;
+#pragma unroll
+  for (int i = 0; i < sh_dim; ++i) {
+    rgb_ch[i % 3] += basis[i / 3] * __half2float(attr[i]);
   }
   rgb.x = fmaxf(rgb.x, 0.f);
   rgb.y = fmaxf(rgb.y, 0.f);
@@ -121,7 +139,7 @@ __device__ bool find_next_face_points(const float *points,
     float dp = dot(nrm, d);
     if (dp <= 0.f)
       continue;
-    float t = dot(face - o, nrm) / (dp + 1e-20f);
+    float t = dot(face - o, nrm) / dp;
     if (t < t1) {
       t1 = t;
       next_idx = nb;
@@ -132,12 +150,12 @@ __device__ bool find_next_face_points(const float *points,
   return next_idx >= 0;
 }
 
-// Packed half4 adjacent offsets (dx,dy,dz,0) — radfoam-style face walk.
-__device__ bool find_next_face_offsets(const int32_t *adj_idx,
-                                       const int32_t *adj_off,
-                                       const __half *adj_diff, int cur,
-                                       float3 o, float3 d, float3 primal,
-                                       float *t1_out, int *next_local_out) {
+// Packed half4 adjacent offsets — requires adj_diff padded by +kAdjPad entries
+// so OOB chunk loads are safe (same as radfoam).
+__device__ __forceinline__ bool find_next_face_offsets(
+    const int32_t *adj_idx, const int32_t *adj_off, const __half *adj_diff,
+    int cur, float3 o, float3 d, float3 primal, float *t1_out,
+    int *next_local_out) {
   int begin = adj_off[cur];
   int end = adj_off[cur + 1];
   int num_faces = end - begin;
@@ -148,10 +166,7 @@ __device__ bool find_next_face_offsets(const int32_t *adj_idx,
     half2 chunk[kFaceChunk * 2];
 #pragma unroll
     for (int j = 0; j < kFaceChunk; ++j) {
-      int e = begin + i + j;
-      // Safe OOB read: pad with zeros beyond num_faces (same as radfoam chunk)
-      const __half *src =
-          adj_diff + ((i + j) < num_faces ? e : begin) * 4;
+      const __half *src = adj_diff + (begin + i + j) * 4;
       chunk[2 * j] = *reinterpret_cast<const half2 *>(src);
       chunk[2 * j + 1] = *reinterpret_cast<const half2 *>(src + 2);
     }
@@ -162,10 +177,12 @@ __device__ bool find_next_face_offsets(const int32_t *adj_idx,
                               __half2float(chunk[2 * j + 1].x));
       float3 face_origin = primal + offset * 0.5f;
       float dp = dot(offset, d);
-      float t = dot(face_origin - o, offset) / (dp + 1e-20f);
-      if (dp > 0.f && t < t1 && (i + j) < num_faces) {
-        t1 = t;
-        next_local = i + j;
+      if (dp > 0.f) {
+        float t = dot(face_origin - o, offset) / dp;
+        if (t < t1 && (i + j) < num_faces) {
+          t1 = t;
+          next_local = i + j;
+        }
       }
     }
   }
@@ -191,7 +208,6 @@ __device__ __forceinline__ bool step_face(
                                t1_out, next_idx_out);
 }
 
-// ∂t/∂primal for the bisector face between primal and opposite (radfoam).
 __device__ __forceinline__ float3 cell_intersection_grad(float3 primal,
                                                          float3 opposite,
                                                          float3 o, float3 d) {
@@ -244,14 +260,17 @@ __global__ void raytrace_forward_kernel(
                    &next_idx))
       break;
 
-    const float *a = attrs + cur * cfg.attr_dim;
-    float dens = a[cfg.attr_dim - 1];
-    float3 rgb = eval_rgb_sh_f(a, basis, bands, dens);
-    float dt = fmaxf(t1 - t0, 0.f);
-    float alpha = 1.f - expf(-dens * dt);
-    float w = T * alpha;
-    acc = acc + rgb * w;
-    T = T * (1.f - alpha);
+    // Match radfoam: only integrate when the slab has positive thickness.
+    if (t1 > t0) {
+      const float *a = attrs + cur * cfg.attr_dim;
+      float dens = a[cfg.attr_dim - 1];
+      float3 rgb = eval_rgb_sh_f(a, basis, bands, dens);
+      float dt = t1 - t0;
+      float alpha = 1.f - expf(-dens * dt);
+      float w = T * alpha;
+      acc = acc + rgb * w;
+      T = T * (1.f - alpha);
+    }
     t0 = fmaxf(t0, t1);
     cur = next_idx;
     primal =
@@ -293,11 +312,10 @@ __global__ void raytrace_backward_kernel(
   float3 g_rgb = make_f3(grad_rgba[rid * 4 + 0], grad_rgba[rid * 4 + 1],
                          grad_rgba[rid * 4 + 2]);
   float g_alpha = grad_rgba[rid * 4 + 3];
-  float3 rgba_rgb = make_f3(rgba[rid * 4 + 0], rgba[rid * 4 + 1], rgba[rid * 4 + 2]);
+  float3 rgba_rgb =
+      make_f3(rgba[rid * 4 + 0], rgba[rid * 4 + 1], rgba[rid * 4 + 2]);
   float rgba_a = rgba[rid * 4 + 3];
 
-  // When white_bg was applied in-kernel, forward added T into RGB; mirror that
-  // into the transmittance residual path (train usually applies white_bg in Python).
   if (cfg.white_bg) {
     g_alpha -= (g_rgb.x + g_rgb.y + g_rgb.z);
   }
@@ -324,7 +342,8 @@ __global__ void raytrace_backward_kernel(
                    &next_idx))
       break;
 
-    float3 next_point = make_f3(points[next_idx * 3 + 0], points[next_idx * 3 + 1],
+    float3 next_point = make_f3(points[next_idx * 3 + 0],
+                                points[next_idx * 3 + 1],
                                 points[next_idx * 3 + 2]);
 
     const float *a = attrs + cur * cfg.attr_dim;
@@ -337,12 +356,11 @@ __global__ void raytrace_backward_kernel(
 
     accumulated_rgb = accumulated_rgb + rgb * w;
 
-    // Attribute grads (radfoam forward-style residual)
     float3 d_rgb = g_rgb * w;
-    float3 rgb_rest = (rgba_rgb - accumulated_rgb) *
-                      (1.f / (T * (one_m_a + 1e-6f)));
-    float d_alpha =
-        T * (dot(rgb - rgb_rest, g_rgb)) + (1.f - rgba_a) * g_alpha / (one_m_a + 1e-6f);
+    float3 rgb_rest =
+        (rgba_rgb - accumulated_rgb) * (1.f / (T * (one_m_a + 1e-6f)));
+    float d_alpha = T * (dot(rgb - rgb_rest, g_rgb)) +
+                    (1.f - rgba_a) * g_alpha / (one_m_a + 1e-6f);
     float d_dens = d_alpha * dt * one_m_a;
     float d_dt = (dt > 0.f) ? d_alpha * dens * one_m_a : 0.f;
 
@@ -351,7 +369,6 @@ __global__ void raytrace_backward_kernel(
     if (dens > 1e-6f) {
       for (int b = 0; b < bands; ++b) {
         float bw = basis[b];
-        // Zero grad where ReLU clamped rgb channel to 0 (approx match radfoam)
         float gx = (rgb.x == 0.f) ? 0.f : d_rgb.x * bw;
         float gy = (rgb.y == 0.f) ? 0.f : d_rgb.y * bw;
         float gz = (rgb.z == 0.f) ? 0.f : d_rgb.z * bw;
@@ -361,7 +378,6 @@ __global__ void raytrace_backward_kernel(
       }
     }
 
-    // Point grads via ∂t0/∂x, ∂t1/∂x (radfoam cell_intersection_grad)
     float d_t0 = -d_dt;
     float d_t1 = d_dt;
 
@@ -394,7 +410,6 @@ __global__ void raytrace_backward_kernel(
     primal = next_point;
   }
 
-  // Flush residual grad on the last visited site
   if (prev_idx >= 0) {
     atomic_add_f3(points_grad + prev_idx * 3, prev_point_grad);
   }
@@ -428,11 +443,15 @@ __device__ __forceinline__ uint32_t pack_rgba8(float r, float g, float b,
          (static_cast<uint32_t>(gi) << 8) | static_cast<uint32_t>(ri);
 }
 
-__global__ void trace_benchmark_kernel(
+template <int Degree>
+__global__ void trace_benchmark_kernel_t(
     const float *__restrict__ points, const __half *__restrict__ attrs,
     const int32_t *__restrict__ adj_idx, const int32_t *__restrict__ adj_off,
     const __half *__restrict__ adj_diff, const int32_t *__restrict__ start_point,
     uint32_t *__restrict__ rgba8_out, CameraConfig cam, TraceConfig cfg) {
+  constexpr int bands = (Degree + 1) * (Degree + 1);
+  constexpr int attr_dim = 3 * bands + 1;
+
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   int pix_i = tid % cam.width;
   int pix_j = tid / cam.width;
@@ -442,9 +461,8 @@ __global__ void trace_benchmark_kernel(
   float3 o = make_f3(cam.position[0], cam.position[1], cam.position[2]);
   float3 d = cast_pinhole(cam, pix_i, pix_j);
 
-  int bands = (cfg.sh_degree + 1) * (cfg.sh_degree + 1);
-  float basis[16];
-  eval_sh_basis(d, cfg.sh_degree, basis);
+  float basis[bands];
+  eval_sh_basis_t<Degree>(d, basis);
 
   int cur = start_point[0];
   float3 primal =
@@ -456,19 +474,23 @@ __global__ void trace_benchmark_kernel(
   for (int s = 0; s < cfg.max_steps; ++s) {
     if (T <= cfg.weight_threshold)
       break;
-    float t1;
-    int next_idx;
-    if (!step_face(points, adj_idx, adj_off, adj_diff, cur, o, d, primal, &t1,
-                   &next_idx))
-      break;
 
-    const __half *a = attrs + cur * cfg.attr_dim;
-    float dens = __half2float(a[cfg.attr_dim - 1]);
-    float3 rgb = eval_rgb_sh_h(a, basis, bands, dens);
-    float dt = fmaxf(t1 - t0, 0.f);
-    float alpha = 1.f - expf(-dens * dt);
-    acc = acc + rgb * (T * alpha);
-    T = T * (1.f - alpha);
+    float t1;
+    int next_local;
+    if (!find_next_face_offsets(adj_idx, adj_off, adj_diff, cur, o, d, primal,
+                                &t1, &next_local))
+      break;
+    int next_idx = adj_idx[adj_off[cur] + next_local];
+
+    if (t1 > t0) {
+      const __half *a = attrs + cur * attr_dim;
+      float dens = __half2float(a[attr_dim - 1]);
+      float3 rgb = eval_rgb_sh_h_t<Degree>(a, basis, dens);
+      float dt = t1 - t0;
+      float alpha = 1.f - expf(-dens * dt);
+      acc = acc + rgb * (T * alpha);
+      T = T * (1.f - alpha);
+    }
     t0 = fmaxf(t0, t1);
     cur = next_idx;
     primal =
@@ -539,9 +561,28 @@ void launch_trace_benchmark(const float *points, const __half *attrs_half,
   int n_rays = cam.width * cam.height;
   int threads = 512;
   int blocks = (n_rays + threads - 1) / threads;
-  trace_benchmark_kernel<<<blocks, threads, 0, stream>>>(
-      points, attrs_half, adj_idx, adj_off, adj_diff, start_point, rgba8_out,
-      cam, cfg);
+  switch (cfg.sh_degree) {
+  case 0:
+    trace_benchmark_kernel_t<0><<<blocks, threads, 0, stream>>>(
+        points, attrs_half, adj_idx, adj_off, adj_diff, start_point, rgba8_out,
+        cam, cfg);
+    break;
+  case 1:
+    trace_benchmark_kernel_t<1><<<blocks, threads, 0, stream>>>(
+        points, attrs_half, adj_idx, adj_off, adj_diff, start_point, rgba8_out,
+        cam, cfg);
+    break;
+  case 2:
+    trace_benchmark_kernel_t<2><<<blocks, threads, 0, stream>>>(
+        points, attrs_half, adj_idx, adj_off, adj_diff, start_point, rgba8_out,
+        cam, cfg);
+    break;
+  default:
+    trace_benchmark_kernel_t<3><<<blocks, threads, 0, stream>>>(
+        points, attrs_half, adj_idx, adj_off, adj_diff, start_point, rgba8_out,
+        cam, cfg);
+    break;
+  }
 }
 
 void launch_nearest_sites(const float *points, const float *queries,

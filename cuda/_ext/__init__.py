@@ -40,7 +40,7 @@ def get_ext():
             str(csrc / "gcvt_kernels.cu"),
         ],
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O2"],
+        extra_cuda_cflags=["-O3"],
         build_directory=str(build_dir),
         verbose=False,
     )

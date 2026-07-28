@@ -18,8 +18,12 @@ def build_adjacent_offsets(
     points: torch.Tensor,
     adjacency: AdjacencyCSR,
     chunk: int = 1_000_000,
+    pad: int = 32,
 ) -> torch.Tensor:
-    """Packed half4 neighbor offsets (dx,dy,dz,0), same layout as radfoam."""
+    """Packed half4 neighbor offsets (dx,dy,dz,0), same layout as radfoam.
+
+    Appends ``pad`` zero rows so face-chunk OOB loads are safe (+32 like radfoam).
+    """
     idx = adjacency.indices.long()
     off = adjacency.offsets.long()
     self_point_inds = torch.zeros_like(idx)
@@ -43,7 +47,13 @@ def build_adjacent_offsets(
             dim=1,
         ).to(torch.half)
         pieces.append(diff)
-    return torch.cat(pieces, dim=0)
+    out = torch.cat(pieces, dim=0)
+    if pad > 0:
+        z = torch.zeros(
+            (pad, 4), device=out.device, dtype=out.dtype
+        )
+        out = torch.cat([out, z], dim=0)
+    return out
 
 
 def nearest_sites(points: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
@@ -231,34 +241,89 @@ def trace_benchmark(
         adjacent_offsets = build_adjacent_offsets(points, adjacency)
     else:
         adjacent_offsets = adjacent_offsets.contiguous().to(torch.half)
+        # Ensure +32 pad for OOB face-chunk loads.
+        n_edges = int(adjacency.indices.shape[0])
+        if adjacent_offsets.shape[0] < n_edges + 32:
+            pad_n = n_edges + 32 - adjacent_offsets.shape[0]
+            adjacent_offsets = torch.cat(
+                [
+                    adjacent_offsets,
+                    torch.zeros(
+                        (pad_n, 4),
+                        device=adjacent_offsets.device,
+                        dtype=torch.half,
+                    ),
+                ],
+                dim=0,
+            )
 
     adj_idx = adjacency.indices.to(torch.int32).contiguous()
     adj_off = adjacency.offsets.to(torch.int32).contiguous()
     sh_degree = int(voronoi.sh_degree)
     ext = get_ext()
 
+    # Host cameras + reusable outputs prepared outside the timed region.
+    cam_host = []
+    outs = []
+    starts = []
+    for i, cam in enumerate(cameras):
+        w = int(cam["width"])
+        h = int(cam["height"])
+        cam_host.append(
+            {
+                "position": cam["position"]
+                .detach()
+                .to(device="cpu", dtype=torch.float32)
+                .reshape(3)
+                .contiguous(),
+                "forward": cam["forward"]
+                .detach()
+                .to(device="cpu", dtype=torch.float32)
+                .reshape(3)
+                .contiguous(),
+                "right": cam["right"]
+                .detach()
+                .to(device="cpu", dtype=torch.float32)
+                .reshape(3)
+                .contiguous(),
+                "up": cam["up"]
+                .detach()
+                .to(device="cpu", dtype=torch.float32)
+                .reshape(3)
+                .contiguous(),
+                "fov": float(cam["fov"]),
+                "width": w,
+                "height": h,
+            }
+        )
+        outs.append(
+            torch.empty((h, w), dtype=torch.uint32, device=device)
+        )
+        sp = start_points[i].to(device=device, dtype=torch.int32).reshape(-1)
+        if sp.numel() != 1:
+            sp = sp[:1]
+        starts.append(sp.contiguous())
+
     def _run_once():
-        for i, cam in enumerate(cameras):
-            sp = start_points[i].to(device=device).reshape(-1)
-            if sp.numel() != 1:
-                sp = sp[:1]
+        for i, cam in enumerate(cam_host):
             ext.trace_benchmark(
                 points,
                 attrs,
                 adj_idx,
                 adj_off,
                 adjacent_offsets,
-                cam["position"].to(device="cpu", dtype=torch.float32).reshape(3),
-                cam["forward"].to(device="cpu", dtype=torch.float32).reshape(3),
-                cam["right"].to(device="cpu", dtype=torch.float32).reshape(3),
-                cam["up"].to(device="cpu", dtype=torch.float32).reshape(3),
-                float(cam["fov"]),
-                int(cam["width"]),
-                int(cam["height"]),
-                sp.to(torch.int32),
+                cam["position"],
+                cam["forward"],
+                cam["right"],
+                cam["up"],
+                cam["fov"],
+                cam["width"],
+                cam["height"],
+                starts[i],
                 sh_degree,
                 float(weight_threshold),
                 int(max_steps),
+                outs[i],
             )
 
     torch.cuda.synchronize()

@@ -18,11 +18,8 @@ setup(
             include_dirs=[str(csrc)],
             extra_compile_args={
                 "cxx": ["-O3"],
-                # gcvt_kernels.cu uses conservative -O2 (no fast_math) to
-                # preserve parity with the upstream standalone binary.
-                # Both files share the same nvcc flags; fast_math is safe for
-                # raytrace kernels but kept off here for numerical parity.
-                "nvcc": ["-O2"],
+                # -O3 for raytrace; no --use_fast_math so gCVT stays parity-safe.
+                "nvcc": ["-O3"],
             },
         )
     ],

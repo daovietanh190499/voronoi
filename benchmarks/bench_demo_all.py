@@ -42,6 +42,22 @@ SCENES = {
         "config": REPO
         / "radfoam_data/checkpoints_v1/counter/config_eval_ds8.yaml",
     },
+    "kitchen": {
+        "ckpt": REPO / "radfoam_data/checkpoints_v1/kitchen/model.pt",
+        "config": REPO / "radfoam_data/checkpoints_v1/kitchen/config_eval_ds8.yaml",
+    },
+    "garden": {
+        "ckpt": REPO / "radfoam_data/checkpoints_v1/garden/model.pt",
+        "config": REPO / "radfoam_data/checkpoints_v1/garden/config_eval_ds8.yaml",
+    },
+    "bicycle": {
+        "ckpt": REPO / "radfoam_data/checkpoints_v1/bicycle/model.pt",
+        "config": REPO / "radfoam_data/checkpoints_v1/bicycle/config_eval_ds8.yaml",
+    },
+    "stump": {
+        "ckpt": REPO / "radfoam_data/checkpoints_v1/stump/model.pt",
+        "config": REPO / "radfoam_data/checkpoints_v1/stump/config_eval_ds8.yaml",
+    },
     "bonsai_1k": {
         "ckpt": REPO / "radfoam/output/bonsai_1k/model.pt",
         "config": REPO / "radfoam/output/bonsai_1k/config.yaml",

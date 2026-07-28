@@ -6,6 +6,9 @@
 
 namespace vu_cuda {
 
+// Face-walk OOB pad for half4 adjacent offsets (must match radfoam +32).
+constexpr int kAdjacentOffsetPad = 32;
+
 struct TraceConfig {
   float weight_threshold;
   int max_steps;

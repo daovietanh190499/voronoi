@@ -17,8 +17,8 @@ densify_until: 11000
 densify_factor: 1.15
 white_background: true
 quantile_weight: 0.0
-experiment_name: bonsai_1k_vu_cuda_pg
-out_dir: voronoi_utils/example/radfoam/output/bonsai_1k_vu_cuda_pg
+experiment_name: bonsai_1k_gdel_restore
+out_dir: voronoi_utils/example/radfoam/output/bonsai_1k_gdel_restore
 log_every: 100
 # Same as radfoam (fits on 6GB with streaming CUDA bwd ~1.3GB peak).
 rays_per_batch: 1000000

@@ -7,12 +7,28 @@
 
 namespace {
 
+torch::Tensor as_cuda_contig(torch::Tensor t, torch::ScalarType dtype) {
+  if (t.scalar_type() != dtype)
+    t = t.to(dtype);
+  if (!t.is_contiguous())
+    t = t.contiguous();
+  return t;
+}
+
+torch::Tensor as_cpu_f32_vec3(torch::Tensor t) {
+  t = t.reshape({-1}).contiguous();
+  if (t.is_cuda() || t.scalar_type() != torch::kFloat32)
+    t = t.to(torch::kCPU, torch::kFloat32).contiguous();
+  TORCH_CHECK(t.numel() >= 3, "camera vector must have 3 elements");
+  return t;
+}
+
 torch::Tensor nearest_sites(torch::Tensor points, torch::Tensor queries) {
   TORCH_CHECK(points.is_cuda() && queries.is_cuda(), "tensors must be CUDA");
   TORCH_CHECK(points.dim() == 2 && points.size(-1) == 3);
   TORCH_CHECK(queries.size(-1) == 3);
-  points = points.contiguous().to(torch::kFloat32);
-  queries = queries.contiguous().to(torch::kFloat32);
+  points = as_cuda_contig(points, torch::kFloat32);
+  queries = as_cuda_contig(queries, torch::kFloat32);
   auto flat_q = queries.reshape({-1, 3});
   auto out = torch::empty({flat_q.size(0)},
                           torch::dtype(torch::kInt32).device(points.device()));
@@ -32,19 +48,20 @@ std::vector<torch::Tensor> raytrace_forward(
     c10::optional<torch::Tensor> adj_diff_opt, int sh_degree,
     float weight_threshold, int max_steps, bool white_bg) {
   TORCH_CHECK(points.is_cuda() && attrs.is_cuda() && rays.is_cuda());
-  points = points.contiguous().to(torch::kFloat32);
-  attrs = attrs.contiguous().to(torch::kFloat32);
-  adj_idx = adj_idx.contiguous().to(torch::kInt32);
-  adj_off = adj_off.contiguous().to(torch::kInt32);
-  rays = rays.contiguous().to(torch::kFloat32);
-  start = start.contiguous().to(torch::kInt32);
+  points = as_cuda_contig(points, torch::kFloat32);
+  attrs = as_cuda_contig(attrs, torch::kFloat32);
+  adj_idx = as_cuda_contig(adj_idx, torch::kInt32);
+  adj_off = as_cuda_contig(adj_off, torch::kInt32);
+  rays = as_cuda_contig(rays, torch::kFloat32);
+  start = as_cuda_contig(start, torch::kInt32);
 
   const __half *adj_diff_ptr = nullptr;
   torch::Tensor adj_diff;
   if (adj_diff_opt.has_value() && adj_diff_opt.value().defined()) {
-    adj_diff = adj_diff_opt.value().contiguous().to(torch::kFloat16);
+    adj_diff = as_cuda_contig(adj_diff_opt.value(), torch::kFloat16);
     TORCH_CHECK(adj_diff.dim() == 2 && adj_diff.size(-1) == 4);
-    TORCH_CHECK(adj_diff.size(0) == adj_idx.size(0));
+    // Allow +32 pad entries for safe OOB face-chunk loads.
+    TORCH_CHECK(adj_diff.size(0) >= adj_idx.size(0));
     adj_diff_ptr = reinterpret_cast<const __half *>(adj_diff.data_ptr<at::Half>());
   }
 
@@ -87,21 +104,21 @@ std::vector<torch::Tensor> raytrace_backward(
     c10::optional<torch::Tensor> adj_diff_opt, int sh_degree,
     float weight_threshold, int max_steps, bool white_bg) {
   TORCH_CHECK(points.is_cuda() && attrs.is_cuda() && grad_rgba.is_cuda());
-  points = points.contiguous().to(torch::kFloat32);
-  attrs = attrs.contiguous().to(torch::kFloat32);
-  adj_idx = adj_idx.contiguous().to(torch::kInt32);
-  adj_off = adj_off.contiguous().to(torch::kInt32);
-  rays = rays.contiguous().to(torch::kFloat32);
-  start = start.contiguous().to(torch::kInt32);
-  rgba = rgba.contiguous().to(torch::kFloat32);
-  grad_rgba = grad_rgba.contiguous().to(torch::kFloat32);
+  points = as_cuda_contig(points, torch::kFloat32);
+  attrs = as_cuda_contig(attrs, torch::kFloat32);
+  adj_idx = as_cuda_contig(adj_idx, torch::kInt32);
+  adj_off = as_cuda_contig(adj_off, torch::kInt32);
+  rays = as_cuda_contig(rays, torch::kFloat32);
+  start = as_cuda_contig(start, torch::kInt32);
+  rgba = as_cuda_contig(rgba, torch::kFloat32);
+  grad_rgba = as_cuda_contig(grad_rgba, torch::kFloat32);
 
   const __half *adj_diff_ptr = nullptr;
   torch::Tensor adj_diff;
   if (adj_diff_opt.has_value() && adj_diff_opt.value().defined()) {
-    adj_diff = adj_diff_opt.value().contiguous().to(torch::kFloat16);
+    adj_diff = as_cuda_contig(adj_diff_opt.value(), torch::kFloat16);
     TORCH_CHECK(adj_diff.dim() == 2 && adj_diff.size(-1) == 4);
-    TORCH_CHECK(adj_diff.size(0) == adj_idx.size(0));
+    TORCH_CHECK(adj_diff.size(0) >= adj_idx.size(0));
     adj_diff_ptr = reinterpret_cast<const __half *>(adj_diff.data_ptr<at::Half>());
   }
 
@@ -136,10 +153,10 @@ std::vector<torch::Tensor> raytrace_backward(
 void fill_camera(vu_cuda::CameraConfig *cam, torch::Tensor position,
                  torch::Tensor forward, torch::Tensor right, torch::Tensor up,
                  float fov, int width, int height) {
-  position = position.contiguous().to(torch::kFloat32).cpu();
-  forward = forward.contiguous().to(torch::kFloat32).cpu();
-  right = right.contiguous().to(torch::kFloat32).cpu();
-  up = up.contiguous().to(torch::kFloat32).cpu();
+  position = as_cpu_f32_vec3(position);
+  forward = as_cpu_f32_vec3(forward);
+  right = as_cpu_f32_vec3(right);
+  up = as_cpu_f32_vec3(up);
   auto *p = position.data_ptr<float>();
   auto *f = forward.data_ptr<float>();
   auto *r = right.data_ptr<float>();
@@ -160,20 +177,31 @@ torch::Tensor trace_benchmark(
     torch::Tensor adj_off, torch::Tensor adj_diff, torch::Tensor position,
     torch::Tensor forward, torch::Tensor right, torch::Tensor up, float fov,
     int width, int height, torch::Tensor start_point, int sh_degree,
-    float weight_threshold, int max_steps) {
+    float weight_threshold, int max_steps,
+    c10::optional<torch::Tensor> out_opt) {
   TORCH_CHECK(points.is_cuda() && attrs.is_cuda() && adj_diff.is_cuda());
-  points = points.contiguous().to(torch::kFloat32);
-  attrs = attrs.contiguous().to(torch::kFloat16);
-  adj_idx = adj_idx.contiguous().to(torch::kInt32);
-  adj_off = adj_off.contiguous().to(torch::kInt32);
-  adj_diff = adj_diff.contiguous().to(torch::kFloat16);
-  start_point = start_point.contiguous().to(torch::kInt32).reshape({1});
+  points = as_cuda_contig(points, torch::kFloat32);
+  attrs = as_cuda_contig(attrs, torch::kFloat16);
+  adj_idx = as_cuda_contig(adj_idx, torch::kInt32);
+  adj_off = as_cuda_contig(adj_off, torch::kInt32);
+  adj_diff = as_cuda_contig(adj_diff, torch::kFloat16);
+  start_point = as_cuda_contig(start_point, torch::kInt32).reshape({1});
 
   TORCH_CHECK(adj_diff.dim() == 2 && adj_diff.size(-1) == 4);
-  TORCH_CHECK(adj_diff.size(0) == adj_idx.size(0));
+  TORCH_CHECK(adj_diff.size(0) >= adj_idx.size(0));
 
-  auto out = torch::empty({height, width},
-                          torch::dtype(torch::kUInt32).device(points.device()));
+  torch::Tensor out;
+  if (out_opt.has_value() && out_opt.value().defined()) {
+    out = out_opt.value();
+    TORCH_CHECK(out.is_cuda());
+    TORCH_CHECK(out.scalar_type() == torch::kUInt32);
+    TORCH_CHECK(out.numel() == static_cast<int64_t>(width) * height);
+    if (!out.is_contiguous())
+      out = out.contiguous();
+  } else {
+    out = torch::empty({height, width},
+                       torch::dtype(torch::kUInt32).device(points.device()));
+  }
 
   vu_cuda::CameraConfig cam;
   fill_camera(&cam, position, forward, right, up, fov, width, height);
@@ -220,7 +248,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("raytrace_backward", &raytrace_backward,
         "Voronoi face-walk backward (points + attr grads)");
   m.def("trace_benchmark", &trace_benchmark,
-        "Camera-path FPS kernel (half attrs + half4 offsets)");
+        "Camera-path FPS kernel (half attrs + half4 offsets)",
+        py::arg("points"), py::arg("attrs"), py::arg("adj_idx"),
+        py::arg("adj_off"), py::arg("adj_diff"), py::arg("position"),
+        py::arg("forward"), py::arg("right"), py::arg("up"), py::arg("fov"),
+        py::arg("width"), py::arg("height"), py::arg("start_point"),
+        py::arg("sh_degree"), py::arg("weight_threshold"), py::arg("max_steps"),
+        py::arg("out") = py::none());
   m.def("gcvt_run_labels", &gcvt_run_labels,
         "gCVT-3D: returns label volume [S,S,S] int32");
   m.def("gcvt_run_full", &gcvt_run_full,
