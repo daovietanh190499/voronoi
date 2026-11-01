@@ -1,0 +1,48 @@
+# Independent voronoi_utils train — native CUDA fwd/bwd + half4 offsets
+# Closest practical match to radfoam bonsai_1k on RTX 2060 6GB.
+
+# Model
+sh_degree: 3
+init_points: 65536
+final_points: 262144
+activation_scale: 1.0
+device: cuda
+topology: gdel3d
+knn_k: 16
+
+# Pipeline
+iterations: 1000
+densify_from: 2000
+densify_until: 11000
+densify_factor: 1.15
+white_background: true
+quantile_weight: 0.0
+experiment_name: garden_1k_gdel_matched
+out_dir: voronoi_utils/example/radfoam/output/garden_1k_gdel_matched
+log_every: 100
+# Same as radfoam (fits on 6GB with streaming CUDA bwd ~1.3GB peak).
+rays_per_batch: 1000000
+trace_max_steps: 1024
+chunk_rays: 1000000
+test_stride: 1
+test_views: 37
+# Match radfoam: start at 1 and grow in train.py (this is the cap)
+triangulation_update_period: 100
+
+# Optimization (same as radfoam bonsai_1k)
+points_lr_init: 0.0002
+points_lr_final: 0.000005
+density_lr_init: 0.1
+density_lr_final: 0.01
+attributes_lr_init: 0.005
+attributes_lr_final: 0.0005
+sh_factor: 0.02
+freeze_points: 18000
+
+# Dataset
+dataset: colmap
+data_path: data/mipnerf360
+scene: garden
+patch_based: false
+downsample: [8]
+downsample_iterations: [0]

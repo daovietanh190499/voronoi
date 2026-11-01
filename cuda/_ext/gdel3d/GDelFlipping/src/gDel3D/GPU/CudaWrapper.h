@@ -177,7 +177,9 @@ inline int cutGetMaxGflopsDeviceId()
             sm_per_multiproc = arch_cores_sm[2];
         }
 
-        int compute_perf  = deviceProp.multiProcessorCount * sm_per_multiproc * deviceProp.clockRate;
+        int clockKHz = 1;
+        cudaDeviceGetAttribute( &clockKHz, cudaDevAttrClockRate, current_device );
+        int compute_perf  = deviceProp.multiProcessorCount * sm_per_multiproc * clockKHz;
         if( compute_perf  > max_compute_perf ) {
             // If we find GPU with SM major > 2, search only these
             if ( best_SM_arch > 2 ) {

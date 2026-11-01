@@ -141,7 +141,12 @@ Config mặc định (`config_bonsai_1k.yaml`): 1000 iter, `rays_per_batch=1e6`,
 
 ## Ghi chú kỹ thuật
 
-- **Delaunay**: public API chỉ `backend="gdel3d"`. Bản native gDel3D CUDA trong tree có thể chưa build trên CUDA 12; `_gdel3d_ext` fallback Qhull với cùng API.
+- **Parity với radfoam (garden 1k iter, T4)**: PSNR 23.37 / SSIM 0.602 / LPIPS 0.354 so với official 23.36 / 0.605 / 0.354. Ba nguyên nhân từng làm kém ~1.4 dB:
+  1. `adjacent_offsets` (half4) cache lúc dựng Delaunay bị **stale** khi điểm di chuyển; radfoam tính lại trong mỗi forward/backward. Giờ `raytrace(..., refresh_offsets=True)` tự tính lại bằng kernel CUDA `build_adjacent_diff` (đóng góp lớn nhất).
+  2. Backward không bỏ qua slab `t1 <= t0` như forward → gradient điểm sai gấp ~300 lần (cos≈0.002 so với radfoam). Đã sửa; bỏ epsilon `1e-20` ở `cell_intersection_grad` và đổi NaN/Inf thành 0 như radfoam.
+  3. Khởi tạo density: radfoam hoán vị điểm nhưng không hoán vị density nên density thực chất bị xáo trộn (điểm xa bắt đầu đặc → nền). `VoronoiTrainScene(shuffle_init_density=True)` tái tạo hành vi này.
+
+- **Delaunay**: public API chỉ `backend="gdel3d"`, chạy bằng **gDel3D native trên GPU** (đã port lên CUDA 13 / Thrust 3). Build: `bash voronoi_utils/cuda/_ext/gdel3d_native/build.sh` → `voronoi_utils/cuda/_gdel3d_native*.so`. Fallback Qhull CPU chỉ khi đặt `VORONOI_GDEL3D_ALLOW_CPU_FALLBACK=1`.
 - **AABB tree** chưa port — nearest sites dùng brute-force CUDA (ổn cho start theo camera).
 - Backward hỗ trợ **points + attributes** (cùng ý tưởng `cell_intersection_grad` như Radiant Foam).
 - Raytrace CUDA kỳ vọng layout radfoam (SH + density). Attribute tùy chỉnh dùng `ParamLayout` như example `custom_parameter` (topology/adjacency vẫn dùng được).

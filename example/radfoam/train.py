@@ -117,6 +117,7 @@ def train(cfg: Namespace) -> None:
         points_colors=train_handler.points3D_colors,
         topology=topology,
         knn_k=int(getattr(cfg, "knn_k", 16)),
+        shuffle_init_density=bool(getattr(cfg, "shuffle_init_density", True)),
     )
     opt_args = _ns(
         {

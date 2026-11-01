@@ -23,6 +23,24 @@ torch::Tensor as_cpu_f32_vec3(torch::Tensor t) {
   return t;
 }
 
+torch::Tensor build_adjacent_diff(torch::Tensor points, torch::Tensor adj_idx,
+                                  torch::Tensor adj_off) {
+  TORCH_CHECK(points.is_cuda());
+  points = as_cuda_contig(points, torch::kFloat32);
+  adj_idx = as_cuda_contig(adj_idx, torch::kInt32);
+  adj_off = as_cuda_contig(adj_off, torch::kInt32);
+  int n_edges = static_cast<int>(adj_idx.size(0));
+  auto out = torch::zeros({n_edges + vu_cuda::kAdjacentOffsetPad, 4},
+                          torch::dtype(torch::kFloat16).device(points.device()));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  vu_cuda::launch_build_adjacent_diff(
+      points.data_ptr<float>(), adj_idx.data_ptr<int32_t>(),
+      adj_off.data_ptr<int32_t>(),
+      reinterpret_cast<__half *>(out.data_ptr<at::Half>()),
+      static_cast<int>(points.size(0)), n_edges, stream.stream());
+  return out;
+}
+
 torch::Tensor nearest_sites(torch::Tensor points, torch::Tensor queries) {
   TORCH_CHECK(points.is_cuda() && queries.is_cuda(), "tensors must be CUDA");
   TORCH_CHECK(points.dim() == 2 && points.size(-1) == 3);
@@ -102,7 +120,8 @@ std::vector<torch::Tensor> raytrace_backward(
     torch::Tensor adj_off, torch::Tensor rays, torch::Tensor start,
     torch::Tensor rgba, torch::Tensor grad_rgba,
     c10::optional<torch::Tensor> adj_diff_opt, int sh_degree,
-    float weight_threshold, int max_steps, bool white_bg) {
+    float weight_threshold, int max_steps, bool white_bg,
+    bool flush_last_cell) {
   TORCH_CHECK(points.is_cuda() && attrs.is_cuda() && grad_rgba.is_cuda());
   points = as_cuda_contig(points, torch::kFloat32);
   attrs = as_cuda_contig(attrs, torch::kFloat32);
@@ -137,6 +156,7 @@ std::vector<torch::Tensor> raytrace_backward(
   cfg.sh_degree = sh_degree;
   cfg.attr_dim = static_cast<int>(attrs.size(-1));
   cfg.white_bg = white_bg ? 1 : 0;
+  cfg.flush_last_cell = flush_last_cell ? 1 : 0;
 
   auto stream = at::cuda::getCurrentCUDAStream();
   vu_cuda::launch_raytrace_backward(
@@ -243,10 +263,17 @@ gcvt_run_full(torch::Tensor density, int n_points, int depth, int max_iter) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "voronoi_utils native CUDA kernels (independent of radfoam)";
   m.def("nearest_sites", &nearest_sites, "Brute-force nearest site indices");
+  m.def("build_adjacent_diff", &build_adjacent_diff,
+        "Packed half4 neighbor offsets from current points (+pad rows)");
   m.def("raytrace_forward", &raytrace_forward,
         "Voronoi face-walk forward (optional half4 adjacent offsets)");
   m.def("raytrace_backward", &raytrace_backward,
-        "Voronoi face-walk backward (points + attr grads)");
+        "Voronoi face-walk backward (points + attr grads)",
+        py::arg("points"), py::arg("attrs"), py::arg("adj_idx"),
+        py::arg("adj_off"), py::arg("rays"), py::arg("start"), py::arg("rgba"),
+        py::arg("grad_rgba"), py::arg("adj_diff"), py::arg("sh_degree"),
+        py::arg("weight_threshold"), py::arg("max_steps"), py::arg("white_bg"),
+        py::arg("flush_last_cell") = false);
   m.def("trace_benchmark", &trace_benchmark,
         "Camera-path FPS kernel (half attrs + half4 offsets)",
         py::arg("points"), py::arg("attrs"), py::arg("adj_idx"),

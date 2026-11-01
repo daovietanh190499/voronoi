@@ -32,8 +32,10 @@ class VoronoiTrainScene(nn.Module):
         points_colors: Optional[torch.Tensor] = None,
         topology: str = "gdel3d",
         knn_k: int = 16,
+        shuffle_init_density: bool = True,
     ):
         super().__init__()
+        self.shuffle_init_density = bool(shuffle_init_density)
         self.device = device
         self.attr_dtype = attr_dtype
         self.sh_degree = int(sh_degree)
@@ -104,6 +106,16 @@ class VoronoiTrainScene(nn.Module):
             ],
             dim=0,
         ).to(self.device)
+
+        # radfoam permutes the points into Delaunay (spatial) order but leaves
+        # this density vector in its original order, so the initial densities are
+        # effectively *shuffled* w.r.t. the points: ~4% of scene points start
+        # (almost) transparent and the far random points start opaque (acts as a
+        # background fill). Reproduce that behaviour.
+        if self.shuffle_init_density:
+            primal_density = primal_density[
+                torch.randperm(primal_density.shape[0], device=self.device)
+            ]
 
         torch.cuda.empty_cache()
         self.primal_points = nn.Parameter(primal_points)

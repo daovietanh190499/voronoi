@@ -86,9 +86,10 @@ class COLMAPScene:
         poses, all_rays, all_rgbs = [], [], []
         for name in tqdm(names, desc=f"colmap:{split}"):
             image = name_to_image[name]
-            c2w = torch.tensor(
-                image.cam_from_world.inverse().matrix(), dtype=torch.float32
-            )
+            cfw = image.cam_from_world
+            if callable(cfw):  # pycolmap >= 3.12 / 4.x: method
+                cfw = cfw()
+            c2w = torch.tensor(cfw.inverse().matrix(), dtype=torch.float32)
             poses.append(c2w)
             world_ray_dirs = torch.einsum("ij,kj->ik", cam_ray_dirs, c2w[:, :3])
             world_ray_origins = c2w[:, 3] + torch.zeros_like(cam_ray_dirs)

@@ -42,6 +42,13 @@ DAMAGE.
 #pragma once
 
 #include "../CommonTypes.h"
+#include <thrust/device_malloc.h>
+#include <thrust/device_free.h>
+#include <thrust/device_ptr.h>
+#include <thrust/device_reference.h>
+#include <thrust/fill.h>
+#include <thrust/copy.h>
+#include <thrust/host_vector.h>
 
 ////////////////////////////////////////////////////////////////////// GPU Exact predicates
 

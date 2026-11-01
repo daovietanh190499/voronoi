@@ -41,12 +41,8 @@ DAMAGE.
 
 #pragma once
 
-#ifndef __CUDACC__
-#define __CUDACC__
+#include <cuda_runtime.h>
 #include <device_launch_parameters.h>
-#include <device_functions.h>
-#undef __CUDACC__
-#endif
 
 #include "GPUDecl.h"
 

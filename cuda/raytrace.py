@@ -22,38 +22,21 @@ def build_adjacent_offsets(
 ) -> torch.Tensor:
     """Packed half4 neighbor offsets (dx,dy,dz,0), same layout as radfoam.
 
-    Appends ``pad`` zero rows so face-chunk OOB loads are safe (+32 like radfoam).
+    Rows are ``points[neighbor] - points[site]`` for every CSR edge, plus ``pad``
+    zero rows so face-chunk OOB loads are safe (+32 like radfoam).
+
+    NOTE: these offsets depend on the *current* point positions. If points move
+    (training) they must be recomputed before every trace -- radfoam does this
+    inside every forward/backward (``prefetch_adjacent_diff``). ``raytrace`` does
+    it automatically when ``refresh_offsets=True`` (default).
     """
-    idx = adjacency.indices.long()
-    off = adjacency.offsets.long()
-    self_point_inds = torch.zeros_like(idx)
-    scatter_inds = off[1:-1]
-    self_point_inds.scatter_add_(
-        0, scatter_inds, torch.ones_like(scatter_inds)
+    del chunk
+    assert pad == 32, "pad is fixed by the CUDA kernel"
+    return get_ext().build_adjacent_diff(
+        points.detach().float().contiguous(),
+        adjacency.indices.to(torch.int32).contiguous(),
+        adjacency.offsets.to(torch.int32).contiguous(),
     )
-    self_point_inds = torch.cumsum(self_point_inds, dim=0)
-    pieces = []
-    pts = points.float()
-    for s in range(0, idx.shape[0], chunk):
-        e = min(s + chunk, idx.shape[0])
-        diff = pts[idx[s:e]] - pts[self_point_inds[s:e]]
-        diff = torch.cat(
-            [
-                diff,
-                torch.zeros(
-                    diff.shape[0], 1, device=diff.device, dtype=diff.dtype
-                ),
-            ],
-            dim=1,
-        ).to(torch.half)
-        pieces.append(diff)
-    out = torch.cat(pieces, dim=0)
-    if pad > 0:
-        z = torch.zeros(
-            (pad, 4), device=out.device, dtype=out.dtype
-        )
-        out = torch.cat([out, z], dim=0)
-    return out
 
 
 def nearest_sites(points: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
@@ -76,6 +59,7 @@ class _TraceVoronoiFn(torch.autograd.Function):
         weight_threshold,
         max_steps,
         white_bg,
+        flush_last_cell=False,
     ):
         ext = get_ext()
         rgba, n_isect = ext.raytrace_forward(
@@ -106,6 +90,7 @@ class _TraceVoronoiFn(torch.autograd.Function):
         ctx.weight_threshold = float(weight_threshold)
         ctx.max_steps = int(max_steps)
         ctx.white_bg = bool(white_bg)
+        ctx.flush_last_cell = bool(flush_last_cell)
         return rgba, n_isect
 
     @staticmethod
@@ -115,7 +100,7 @@ class _TraceVoronoiFn(torch.autograd.Function):
         points, attrs, adj_idx, adj_off, rays, start, rgba = saved[:7]
         adj_diff = saved[7] if ctx.has_adj_diff else None
         if grad_rgba is None:
-            return (None,) * 11
+            return (None,) * 12
         ext = get_ext()
         points_grad, attrs_grad = ext.raytrace_backward(
             points,
@@ -131,7 +116,11 @@ class _TraceVoronoiFn(torch.autograd.Function):
             ctx.weight_threshold,
             ctx.max_steps,
             ctx.white_bg,
+            ctx.flush_last_cell,
         )
+        # radfoam parity: non-finite grads (degenerate faces) are dropped
+        points_grad = torch.nan_to_num(points_grad, nan=0.0, posinf=0.0, neginf=0.0)
+        attrs_grad = torch.nan_to_num(attrs_grad, nan=0.0, posinf=0.0, neginf=0.0)
         return (
             points_grad,
             attrs_grad,
@@ -140,6 +129,7 @@ class _TraceVoronoiFn(torch.autograd.Function):
             None,
             None,
             None,  # adj_diff
+            None,
             None,
             None,
             None,
@@ -162,6 +152,8 @@ def raytrace(
     max_steps: int = 1024,
     white_bg: bool = False,
     chunk_rays: int = 16384,
+    flush_last_cell: bool = False,
+    refresh_offsets: bool = True,
 ) -> TraceResult:
     """Trace with native CUDA kernels (+ autograd on points/attrs).
 
@@ -198,7 +190,12 @@ def raytrace(
 
     adj_diff = None
     if adjacent_offsets is not None:
-        adj_diff = adjacent_offsets.contiguous().to(torch.half)
+        if refresh_offsets:
+            # Offsets cached at triangulation time go stale as points move
+            # (this was the main quality bug vs radfoam): rebuild from current xyz.
+            adj_diff = build_adjacent_offsets(points.detach(), adjacency)
+        else:
+            adj_diff = adjacent_offsets.contiguous().to(torch.half)
 
     rgba, n_isect = _TraceVoronoiFn.apply(
         points,
@@ -212,6 +209,7 @@ def raytrace(
         float(weight_threshold),
         int(max_steps),
         bool(white_bg),
+        bool(flush_last_cell),
     )
     return TraceResult(
         rgba=rgba.reshape(*shape, 4),

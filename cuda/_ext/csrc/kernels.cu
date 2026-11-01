@@ -216,7 +216,9 @@ __device__ __forceinline__ float3 cell_intersection_grad(float3 primal,
   float num = dot(face_origin - o, face_normal);
   float dp = dot(face_normal, d);
   float3 grad = d * num + (o - primal) * dp;
-  return grad * (1.f / (dp * dp + 1e-20f));
+  // No epsilon (matches radfoam): degenerate faces give inf/NaN, which the
+  // autograd wrapper zeroes. An epsilon turns them into huge finite grads.
+  return grad * (1.f / (dp * dp));
 }
 
 __device__ __forceinline__ void atomic_add_f3(float *dst, float3 v) {
@@ -342,6 +344,16 @@ __global__ void raytrace_backward_kernel(
                    &next_idx))
       break;
 
+    // Forward only integrates slabs with t1 > t0. Backward MUST skip the same
+    // cells: otherwise cell_intersection_grad() of faces the ray never crosses
+    // (prev/current bookkeeping) injects huge spurious point gradients.
+    if (!(t1 > t0)) {
+      cur = next_idx;
+      primal = make_f3(points[cur * 3 + 0], points[cur * 3 + 1],
+                       points[cur * 3 + 2]);
+      continue;
+    }
+
     float3 next_point = make_f3(points[next_idx * 3 + 0],
                                 points[next_idx * 3 + 1],
                                 points[next_idx * 3 + 2]);
@@ -410,7 +422,7 @@ __global__ void raytrace_backward_kernel(
     primal = next_point;
   }
 
-  if (prev_idx >= 0) {
+  if (cfg.flush_last_cell && prev_idx >= 0) {
     atomic_add_f3(points_grad + prev_idx * 3, prev_point_grad);
   }
 }
@@ -583,6 +595,36 @@ void launch_trace_benchmark(const float *points, const __half *attrs_half,
         cam, cfg);
     break;
   }
+}
+
+__global__ void build_adjacent_diff_kernel(const float *__restrict__ points,
+                                           const int32_t *__restrict__ adj_idx,
+                                           const int32_t *__restrict__ adj_off,
+                                           __half *__restrict__ out,
+                                           int n_points) {
+  int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= n_points)
+    return;
+  float px = points[p * 3 + 0], py = points[p * 3 + 1], pz = points[p * 3 + 2];
+  int b = adj_off[p], e = adj_off[p + 1];
+  for (int k = b; k < e; ++k) {
+    int q = adj_idx[k];
+    __half *o = out + (size_t)k * 4;
+    o[0] = __float2half(points[q * 3 + 0] - px);
+    o[1] = __float2half(points[q * 3 + 1] - py);
+    o[2] = __float2half(points[q * 3 + 2] - pz);
+    o[3] = __float2half(0.f);
+  }
+}
+
+void launch_build_adjacent_diff(const float *points, const int32_t *adj_idx,
+                                const int32_t *adj_off, __half *out,
+                                int n_points, int /*n_edges*/,
+                                cudaStream_t stream) {
+  int threads = 256;
+  int blocks = (n_points + threads - 1) / threads;
+  build_adjacent_diff_kernel<<<blocks, threads, 0, stream>>>(
+      points, adj_idx, adj_off, out, n_points);
 }
 
 void launch_nearest_sites(const float *points, const float *queries,

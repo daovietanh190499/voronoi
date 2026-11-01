@@ -15,6 +15,7 @@ struct TraceConfig {
   int sh_degree;
   int attr_dim;
   int white_bg;
+  int flush_last_cell;  // backward: also flush grad of the last visited cell
 };
 
 struct CameraConfig {
@@ -48,6 +49,13 @@ void launch_trace_benchmark(
     const int32_t *adj_off, const __half *adj_diff, const int32_t *start_point,
     uint32_t *rgba8_out, CameraConfig cam, TraceConfig cfg,
     cudaStream_t stream);
+
+// Recompute packed half4 neighbor offsets from the *current* point positions.
+// out must hold (n_edges + kAdjacentOffsetPad) rows of 4 halves (pad zeroed by
+// caller). One thread per edge.
+void launch_build_adjacent_diff(const float *points, const int32_t *adj_idx,
+                                const int32_t *adj_off, __half *out,
+                                int n_points, int n_edges, cudaStream_t stream);
 
 void launch_nearest_sites(const float *points, const float *queries,
                           int32_t *out_idx, int n_points, int n_queries,
